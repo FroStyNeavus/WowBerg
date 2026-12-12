@@ -1,204 +1,271 @@
 """Main entrypoint for non-HTTP startup tasks."""
 
+import json
 import threading
+from typing import Callable
+
+# Use UTC timestamps for fetch-based export filenames.
+from datetime import datetime, timezone
 
 from wowberg.blizzard_oath_client import BlizzardOAuthClient, BlizzardRegions
-from wowberg.services.auction import AuctionDataService
-from wowberg.debug.debug import DebugInterface
-from wowberg.schema import init_db
+from wowberg.services import AuctionDataService
+from wowberg.logger import LogService
+from wowberg.schema import start_db
+from wowberg.dockerizable import Dockerizable
 
 LOCALE = "en_US"
-UPDATE_INTERVAL_SECONDS = 3600 # 30 minutes in seconds, the recommended polling interval for Blizzard auction data
+UPDATE_INTERVAL_SECONDS = 10 * 60  # Wait 10 minutes between task passes.
 
 
-class WowBerg(DebugInterface):
+class WowBerg(Dockerizable):
+    """Run scheduled WowBerg data updates.
+
+    Responsibility:
+    - Initialize the database, run the update scheduler, and shut it down cleanly.
+
+    Methods:
+    - __init__(self): create the scheduler and data service.
+    - _shutdown(self, signum, frame): handle process shutdown signals.
+    - start_wowberg(self): initialize storage and keep the scheduler running.
+    - shutdown_wowberg(self): stop scheduled work.
+    """
+
     def __init__(self) -> None:
-        super().__init__()
+        """Create the scheduler and persistent data service."""
+        super().__init__()  # ← Register signal handlers
         # Persistent data storage for WowBerg, such as cached auction data and metadata.
-        self._persistance_data = {"services": {}}
-        self._scheduler = self.WowBergScheduler()
+        self.scheduler = self.WowBergScheduler()
+        self.data_service = self.WowBergData()
 
-    def run_wowberg(self) -> None:
+    def _shutdown(self, signum, frame):
+        """Handle graceful shutdown on termination signals."""
+        self.shutdown_wowberg()
+
+    def start_wowberg(self) -> None:
         """Start the Blizzard update flow in the background and keep process alive."""
-        self.debugger.log("===== Welcome to WowBerg =====")
-        
-        
-        init_db()
-        self._scheduler.start(tasks={"update_auction_data": self.run_update_db})
+        LogService.log("Starting WowBerg ...", prefix=LogService.LoggingLevels.INFO)
 
-        # Keep main thread alive and handle graceful shutdown
-        try:
-            while not self._scheduler._stop_event.is_set():
-                self._scheduler._stop_event.wait(1)
-        except KeyboardInterrupt:
-            self._scheduler.stop()
-            self.debugger.log(
-                "Scheduler shutting down",
-                prefix=DebugInterface.ErrorLevels.INFO,
-            )
+        start_db()
+        self.scheduler.start(tasks={"update_auction_data": self.data_service.run_update_auctions})
 
-        self.debugger.log("===== Bye WowBerg =====")
-        self.pre_shutdown()
+        # keep main thread alive to allow background scheduler to run, and listen for shutdown signals
+        while not self.scheduler.termination_event.is_set():
+            self.scheduler.termination_event.wait(1)
 
-    def pre_shutdown(self) -> None:
+        LogService.log("Goodbye WowBerg", prefix=LogService.LoggingLevels.INFO)
+
+    def shutdown_wowberg(self) -> None:
         """Stop the scheduler and perform any necessary cleanup."""
-        self._scheduler.wait_for_shutdown()
+        self.scheduler.stop()
+        LogService.log(
+            "Shutdown sequence initiated...saving data...",
+            prefix=LogService.LoggingLevels.INFO,
+        )
 
-    class WowBergScheduler(DebugInterface):
-        def __init__(self, name: str = "WowBergScheduler"):
-            super().__init__()
+    class WowBergScheduler:
+        """Run registered tasks repeatedly on a background thread.
+
+        Responsibility:
+        - Coordinate task execution and support stopping and restarting the loop.
+
+        Methods:
+        - __init__(self, name): initialize scheduler state.
+        - reset(self): clear the prior run state.
+        - start(self, interval_seconds, tasks): start the scheduler thread.
+        - stop(self): signal the scheduler thread to stop.
+        - run(self, interval_seconds, tasks): execute tasks at the configured interval.
+        - execute_tasks(self, tasks): run each registered task synchronously.
+        """
+
+        def __init__(self, name: str = "task-scheduler"):
+            """Initialize scheduler state.
+
+            Args:
+                name: Name used in scheduler log messages.
+            """
             self._name = name
-            self._stop_event = threading.Event()
-            self._scheduler_thread: threading.Thread | None = None
-            self._task_lock = (
-                threading.Lock()
-            )  # Ensure only one update task runs at a time
-            self._tasks = {}
+            self.termination_event = threading.Event()
+            self.thread: threading.Thread | None = None
+            self.task_lock = threading.Lock()  # Ensure only one update task runs at a time
+            self.task = {}
 
-        def _run_scheduler(
-            self, interval_seconds: int, tasks: dict[str, callable] = None
-        ) -> None:
-            """Execute update work repeatedly at the configured interval."""
-            while not self._stop_event.is_set():
-                try:
-                    self._run_tasks(tasks)
-                except Exception as e:
-                    self.debugger.log(
-                        f"Error occurred: {e}",
-                        prefix=DebugInterface.ErrorLevels.CRITICAL,
-                    )
+        # Utility methods for starting and stopping the scheduler
 
-                # case: wait for configured interval
-                # case: if stop event is set, activate thread, and break current loop to stop scheduler
-                if self._stop_event.wait(interval_seconds):
-                    break
-
-        def _run_tasks(self, tasks: dict[str, callable]) -> None:
-            """Run a specific task by name."""
-            if not tasks:
-                self.debugger.log(
-                    "No tasks provided to scheduler.",
-                    prefix=DebugInterface.ErrorLevels.WARN,
-                )
-                return
-
-            for task_name, task_func in tasks.items():
-                with self._task_lock:
-                    self.debugger.log(
-                        f"Task started: {task_name}",
-                        prefix=DebugInterface.ErrorLevels.INFO,
-                    )
-                    try:
-                        task_func()
-                        self.debugger.log(
-                            f"Task completed: {task_name}",
-                            prefix=DebugInterface.ErrorLevels.INFO,
-                        )
-                    except Exception as e:
-                        self.debugger.log(
-                            f"Error in task '{task_name}': {e}",
-                            prefix=DebugInterface.ErrorLevels.CRITICAL,
-                        )
+        def reset(self) -> None:
+            """Reset the scheduler to its initial state."""
+            self.termination_event.clear()
+            self.thread = None
+            self.task = {}
 
         def start(
-            self, interval_seconds: int = UPDATE_INTERVAL_SECONDS, tasks=None
+            self,
+            interval_seconds: int = UPDATE_INTERVAL_SECONDS,
+            tasks: dict[str, Callable] | None = None,
         ) -> None:
-            """Run updates on a background loop without blocking the caller thread."""
+            """Start a background loop for the supplied tasks.
+
+            Args:
+                interval_seconds: Delay after each task pass before the next pass.
+                tasks: Mapping of task names to callables.
+            """
 
             # Guard: Singleton thread for scheduler
-            if self._scheduler_thread and self._scheduler_thread.is_alive():
-                self.debugger.log(
+            if self.thread and self.thread.is_alive():
+                LogService.log(
                     "Scheduler is already running. No action taken.",
-                    prefix=DebugInterface.ErrorLevels.WARN,
+                    prefix=LogService.LoggingLevels.WARN,
                 )
                 return
             # Reset the stop event
-            self._stop_event.clear()
+            self.reset()
+            self.task = tasks or {}
             # Create and start the thread for the scheduler loop
-            self._scheduler_thread = threading.Thread(
-                target=self._run_scheduler,
-                args=(interval_seconds, tasks),
+            self.thread = threading.Thread(
+                target=self.run,
+                args=(interval_seconds, self.task),
                 name="wowberg-auction-updater",
                 daemon=True,
             )
-            self.debugger.log(
-                f"Running {self._name} \n | Interval: {interval_seconds} seconds \n | Tasks: {list(tasks.keys()) if tasks else 'EMPTY'} ",
-                prefix=DebugInterface.ErrorLevels.INFO,
+            LogService.log(
+                f'Starting "{self._name}"',
+                prefix=LogService.LoggingLevels.INFO,
+                args={
+                    "Interval": interval_seconds,
+                    "Tasks": list(tasks.keys()) if tasks else "EMPTY",
+                },
             )
-            self._scheduler_thread.start()
+            self.thread.start()
 
         def stop(self) -> None:
             """Signal the background scheduler loop to stop."""
             # Flag: wakes scheduler thread
-            self._stop_event.set()
+            self.termination_event.set()
 
-        def wait_for_shutdown(self) -> None:
-            """Keep process alive until interrupted, then stop scheduler cleanly."""
+        def run(self, interval_seconds: int, tasks: dict[str, Callable]) -> None:
+            """Execute tasks repeatedly until the stop event is set.
+
+            Args:
+                interval_seconds: Delay after each task pass.
+                tasks: Mapping of task names to callables.
+            """
+            while not self.termination_event.is_set():
+                try:
+                    self.execute_tasks(tasks)
+                except Exception as e:
+                    LogService.log(
+                        f"Error occurred: {e}",
+                        prefix=LogService.LoggingLevels.CRITICAL,
+                    )
+
+                # case: wait for configured interval
+                # case: if stop event is set, activate thread, and break current loop to stop scheduler
+                if self.termination_event.wait(interval_seconds):
+                    break
+
+        def execute_tasks(self, tasks: dict[str, Callable]) -> None:
+            """Execute tasks synchronously, logging each outcome.
+
+            Args:
+                tasks: Mapping of task names to callables.
+            """
+            for task_name, task_func in tasks.items():
+                with self.task_lock:
+                    LogService.log(
+                        f'Started task: "{task_name}"',
+                        prefix=LogService.LoggingLevels.INFO,
+                    )
+                    try:
+                        task_func()
+                        LogService.log(
+                            f'Completed task: "{task_name}"',
+                            prefix=LogService.LoggingLevels.INFO,
+                        )
+                    except Exception as e:
+                        LogService.log(
+                            f'Error in task "{task_name}": {e}',
+                            prefix=LogService.LoggingLevels.CRITICAL,
+                        )
+
+    class WowBergData:
+        """Coordinate Blizzard authentication, auction updates, and JSON exports.
+
+        Responsibility:
+        - Reuse the API client and auction cache across scheduled update cycles.
+
+        Methods:
+        - __init__(self): create the persistent Blizzard client and auction service.
+        - run_update_auctions(self): authenticate and start an auction update.
+        - fetch_and_export_auctions(self, region, realm_name): fetch and export current data.
+        """
+
+        def __init__(self) -> None:
+            """Create the persistent Blizzard client and auction service."""
+            # Kept across scheduler cycles so the token and Last-Modified cache are reused.
+            self.blizzard_client = BlizzardOAuthClient(region=BlizzardRegions.US)
+            self.auction_service = AuctionDataService(client=self.blizzard_client)
+
+        def run_update_auctions(self) -> None:
+            """Ensure a valid Blizzard token, then fetch and export auction data."""
             try:
-                while not self._stop_event.is_set():
-                    self._stop_event.wait(1)
-            except KeyboardInterrupt:
-                self.stop()
-                self.debugger.log(
-                    "Scheduler shutting down",
-                    prefix=DebugInterface.ErrorLevels.INFO,
+                self.blizzard_client.get_token()
+            except Exception as e:
+                LogService.log(
+                    f"Token Service: {e}",
+                    prefix=LogService.LoggingLevels.CRITICAL,
+                    handler="blizzard",
                 )
+                return
 
-    def run_update_db(self) -> None:
-        """Fetch and log the Blizzard OAuth token."""
-        blizzard_client = BlizzardOAuthClient(region=BlizzardRegions.US)
+            self.fetch_and_export_auctions(
+                region=BlizzardRegions.US,
+                realm_name="ursin",
+            )
 
-        try:
-            blizzard_client.authenticate()
-        except Exception as e:
-            self.debugger.log(
-                f"Token Service: {e}",
-                prefix=DebugInterface.ErrorLevels.CRITICAL,
-            )
-            return
+        def fetch_and_export_auctions(
+            self,
+            region: BlizzardRegions,
+            realm_name: str,
+        ) -> None:
+            """Fetch auction data and export the new or cached payload as JSON.
 
-        self.fetch_and_export_auctions(
-            blizzard_client=blizzard_client,
-            region=BlizzardRegions.US,
-            realm_name="ursin",
-        )
+            Args:
+                region: Blizzard region for the auction data.
+                realm_name: Realm slug used to look up its connected realm.
+            """
+            auction_service = self.auction_service
+            try:
+                auction_service.update_all_auctions(
+                    region=region, realm_name=realm_name, cached=True
+                )
+            except Exception as e:
+                LogService.log(
+                    f"Auction Service: {e}",
+                    prefix=LogService.LoggingLevels.CRITICAL,
+                    handler="blizzard",
+                )
+                return
 
-    def fetch_and_export_auctions(
-        self,
-        blizzard_client: BlizzardOAuthClient,
-        region: BlizzardRegions,
-        realm_name: str,
-    ) -> None:
-        # second test fetching from auction data
-        auction_service = AuctionDataService(client=blizzard_client)
-        try:
-            auction_service.update_all_auctions(
-                region=region, realm_name=realm_name, cached=True
+            fetch_timestamp = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H-%M-%SZ"
             )
-        except Exception as e:
-            self.debugger.log(
-                f"Auction Service: {e}",
-                prefix=DebugInterface.ErrorLevels.CRITICAL,
-            )
-            return
-
-        last_modified = auction_service.data_last_modified
-        auction_data = auction_service._data.get("data", "")
-        filename = f"./export_json/{region}_{realm_name}_{last_modified}.json"
-        try:
-            with open(filename, "w", encoding="utf-8") as file:
-                file.write(auction_data)
-            self.debugger.log(
-                f"File created: {filename}",
-                prefix=DebugInterface.ErrorLevels.INFO,
-            )
-        except Exception as e:
-            self.debugger.log(
-                f"Error exporting auction data: {e}",
-                prefix=DebugInterface.ErrorLevels.CRITICAL,
-            )
+            auction_data = auction_service.data
+            filename = f"./export_json/{region}_{realm_name}_{fetch_timestamp}.json"
+            try:
+                with open(filename, "w", encoding="utf-8") as file:
+                    json.dump(auction_data, file)
+                LogService.log(
+                    f'Exported auction data to JSON file: "{filename}"',
+                    prefix=LogService.LoggingLevels.INFO,
+                    handler="blizzard",
+                )
+            except Exception as e:
+                LogService.log(
+                    f"Error exporting auction data: {e}",
+                    prefix=LogService.LoggingLevels.CRITICAL,
+                    handler="blizzard",
+                )
 
 
 if __name__ == "__main__":
     wowberg = WowBerg()
-    wowberg.run_wowberg()
+    wowberg.start_wowberg()
